@@ -37,7 +37,8 @@ export type ThreadActionMenuId =
   | "copy-thread"
   | "copy-thread-id"
   | "archive"
-  | "delete";
+  | "delete"
+  | "select";
 
 /** `group` opens the dialog. `group:<id>` joins that group. `groups` is the submenu itself. */
 export type GroupMenuId = "groups" | "group" | `group:${string}` | "ungroup";
@@ -157,6 +158,7 @@ export type SidebarThreadMenuState = Omit<
   readonly supports: Omit<ThreadActionMenuState["supports"], "autoSettleOptOut">;
   /** Delete asks first only while the confirm setting is on, so only then does it read Delete…. */
   readonly confirmsDelete: boolean;
+  readonly canSelect?: boolean;
 };
 
 /**
@@ -178,6 +180,7 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
     "copy-branch",
     "copy-thread",
     "copy-thread-id",
+    "select",
   ].includes(action);
 }
 
@@ -376,6 +379,14 @@ export function buildSidebarThreadMenuItems(
   resolve: MessageResolver = mSource,
 ): ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> {
   const status: ReadonlyArray<ContextMenuItem<ThreadActionMenuId>> = [
+    ...(state.canSelect
+      ? [
+          {
+            id: "select" as const,
+            label: resolve(msg({ context: "verb, enters multi-select mode for threads" })`Select`),
+          },
+        ]
+      : []),
     ...(state.supports.pinning
       ? [
           state.isPinned

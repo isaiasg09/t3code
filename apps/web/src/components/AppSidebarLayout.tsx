@@ -68,6 +68,7 @@ import {
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { registerCommands, registerMenuAction } from "../shortcuts/dispatcher";
 import { resolveThreadRouteRef } from "../threadRoutes";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
 const MACOS_TRAFFIC_LIGHTS_LEFT_INSET = "var(--desktop-window-controls-inset, 90px)";
@@ -329,7 +330,7 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
   // Wrapped fills the window under the dialogs, where this control would sit on top of it.
   const wrappedOpen = useLocation({ select: (location) => location.pathname === "/wrapped" });
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
-  const { toggleSidebar } = useSidebar();
+  const { isMobile, setOpen, setOpenMobile, toggleSidebar } = useSidebar();
   const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
   const isSidebarVisible = useSidebarVisibility();
   const environmentIdentificationMode = useEnvironmentIdentificationMode();
@@ -337,6 +338,17 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
   const shortcutLabel = shortcutLabelForCommand(keybindings, "sidebar.toggle", {
     context: { usagePageOpen },
   });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- expands a collapsed sidebar when selection mode is entered from the command palette
+  useEffect(() => {
+    if (!showSidebar) return;
+    return useThreadSelectionStore.subscribe((state, prev) => {
+      if (state.selectionMode && !prev.selectionMode) {
+        if (isMobile) setOpenMobile(true);
+        else setOpen(true);
+      }
+    });
+  }, [isMobile, setOpen, setOpenMobile, showSidebar]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- window keydown listener that toggles the sidebar on its shortcut
   useEffect(() => {

@@ -134,10 +134,7 @@ import {
   type SidebarProjectSnapshot,
 } from "../sidebarProjectGrouping";
 import { resolveProjectExpanded, useUiStateStore } from "../uiStateStore";
-import {
-  getThreadKeysToDeselectAfterDelete,
-  useThreadSelectionStore,
-} from "../threadSelectionStore";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import {
   canTurnThreadIntoProject,
   useMarkThreadVisited,
@@ -209,10 +206,10 @@ import { closeThreadPopout, isThreadPoppedOut, threadPopoutsSupported } from "..
 import { popOutThread } from "../threadPopoutActions";
 import {
   applySidebarThreadDrop,
-  groupSidebarThreadsByProject,
-  sidebarFolderExpansionKeys,
   buildBulkTitleRegenerationContextMenuItem,
   buildBulkUnpinContextMenuItem,
+  groupSidebarThreadsByProject,
+  sidebarFolderExpansionKeys,
   deleteSelectedThreadEntries,
   isSidebarNestedLinkClick,
   isTrailingDoubleClick,
@@ -278,6 +275,12 @@ import { onNavigationBlocked } from "../lib/navigationBlockers";
 import { restoreFocusOnThreadReenter } from "../lib/terminalFocus";
 import { SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
 import { SidebarProjectScopeMenu } from "./sidebar/SidebarProjectScopeMenu";
+import {
+  SidebarThreadSelectionBar,
+  type BulkThreadSelectionHandlers,
+} from "./sidebar/SidebarThreadSelectionBar";
+import { resolveBulkThreadActions } from "@t3tools/client-runtime/state/thread-selection";
+import { isEditableFocused } from "../lib/editableFocus";
 import {
   composerDraftHasUserContent,
   DraftId,
@@ -1113,8 +1116,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const { handleNewThread } = newThreadContext;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const clearSelection = useThreadSelectionStore((s) => s.clearSelection);
+  const enterSelectionMode = useThreadSelectionStore((s) => s.enterSelectionMode);
   const toggleThreadSelection = useThreadSelectionStore((s) => s.toggleThread);
+  const toggleSelectAll = useThreadSelectionStore((s) => s.toggleSelectAll);
   const rangeSelectTo = useThreadSelectionStore((s) => s.rangeSelectTo);
+  const setSelectionDeleting = useThreadSelectionStore((s) => s.setDeleting);
+  const finishSelectionDelete = useThreadSelectionStore((s) => s.finishDelete);
   const acknowledgeWoke = useMarkThreadVisited();
   // A Settings or Usage modal keeps the thread behind it current.
   const routeTarget = useShownThreadRouteTarget().shownTarget;
@@ -1200,7 +1207,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     keys: ReadonlySet<string>;
   } | null>(null);
   const snoozingThreadKeysRef = useRef(new Set<string>());
-  const removeFromSelection = useThreadSelectionStore((s) => s.removeFromSelection);
   const openAddProjectCommandPalette = useStableCallback(() => {
     if (isMobile) setOpenMobile(false);
     openCommandPalette({ open: "add-project" });
@@ -1774,6 +1780,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   };
 
   const changeThreadSearch = (query: string) => {
+    if (query.trim().length > 0 && useThreadSelectionStore.getState().isSelecting()) {
+      clearSelection();
+    }
     setThreadSearchQuery(query);
     searchHighlight.setState({ key: null, isKeyboard: false, scrollIntoView: true });
   };
@@ -1865,6 +1874,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const readOpensPullRequestsInRightPanel = useStableCallback(() => routeThreadRef !== null);
   const handleThreadClick = (event: ReactMouseEvent, threadRef: ScopedThreadRef) => {
     if (isSidebarNestedLinkClick(event.target)) return;
+    const selectionState = useThreadSelectionStore.getState();
+    if (selectionState.deleting) {
+      event.preventDefault();
+      return;
+    }
     const isMac = isMacPlatform(navigator.platform);
     const isModClick = isMac ? event.metaKey : event.ctrlKey;
     const threadKey = scopedThreadKey(threadRef);
@@ -1880,6 +1894,11 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     if (event.shiftKey) {
       event.preventDefault();
       rangeSelectTo(threadKey, orderedThreadKeysRef.current, openThreadKey);
+      return;
+    }
+    if (selectionState.selectionMode) {
+      event.preventDefault();
+      toggleThreadSelection(threadKey, null);
       return;
     }
     // macOS keeps counting quick clicks across rows, so only the open row's trailing click is a double-click.
@@ -1917,6 +1936,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     doc.addEventListener("pointerdown", disarm, true);
   };
   const handleThreadClickStable = useStableCallback(handleThreadClick);
+  const handleThreadCheckboxClick = useStableCallback(
+    (event: ReactMouseEvent, threadRef: ScopedThreadRef) => {
+      if (useThreadSelectionStore.getState().deleting) return;
+      const threadKey = scopedThreadKey(threadRef);
+      if (event.shiftKey) {
+        rangeSelectTo(threadKey, orderedThreadKeysRef.current, null);
+        return;
+      }
+      toggleThreadSelection(threadKey, null);
+    },
+  );
 
   // Snapshot navigation before partition mutation; background parks use a null plan.
   const planForwardNavigation = (
@@ -3038,239 +3068,151 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
   };
 
-  const handleMultiSelectContextMenu = useStableCallback(
-    async (position: { x: number; y: number }, source: ContextMenuSource) => {
-      const api = readLocalApi();
-      if (!api) return;
-      const selectedThreadKeys = [...useThreadSelectionStore.getState().selectedThreadKeys];
-      const threadKeys = selectedThreadKeys.filter((threadKey) =>
-        threadByKeyRef.current.has(threadKey),
+  const bulkSettle = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    const liveTargets = targets.flatMap((thread) => {
+      const current = threadByKeyRef.current.get(
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
       );
-      if (threadKeys.length === 0) return;
-      const count = threadKeys.length;
-      const selectionNow = new Date();
-      const selectedThreads = threadKeys.flatMap((threadKey) => {
-        const thread = threadByKeyRef.current.get(threadKey);
-        return thread ? [thread] : [];
-      });
-      const settlingThreads = selectedThreads.filter(
-        (thread) => thread.settledOverride !== "settled",
-      );
-      const canSnoozeSelection = selectedThreads.every(
-        (thread) =>
-          serverConfigs.has(thread.environmentId) &&
-          canSnooze(thread, { now: selectionNow.toISOString() }),
-      );
-      const titleRegenerationThreads = selectedThreads.filter((thread) =>
-        serverConfigs.has(thread.environmentId),
-      );
-      const regeneratableTitleThreads = titleRegenerationThreads.filter(
-        (thread) => thread.titleRegeneration == null,
-      );
-      const titleRegenerationMenuItem = buildBulkTitleRegenerationContextMenuItem(
-        {
-          supportedCount: titleRegenerationThreads.length,
-          actionableCount: regeneratableTitleThreads.length,
-        },
-        messages,
-      );
-      const pinnedSelectedThreads = selectedThreads.filter(
-        (thread) => serverConfigs.has(thread.environmentId) && thread.pinnedAt != null,
-      );
-      const unpinMenuItem = buildBulkUnpinContextMenuItem(
-        {
-          pinnedCount: pinnedSelectedThreads.length,
-        },
-        messages,
-      );
-      // Same rule as the single-thread menu: only a settled, completed run can be marked unread.
-      const markUnreadThreads = selectedThreads.filter(
-        (thread) =>
-          canMarkLatestRunUnread(thread.latestRun, thread.source) &&
-          threadRuntimeCanArchive(thread.runtime),
-      );
-      // Presets sync across environments, so the first selected thread's stand for all.
-      const menuOpenedAt = new Date();
-      const snoozePresets = resolveSnoozePresets(
-        menuOpenedAt,
-        timestampFormat,
-        selectedThreads[0]!.environmentId,
-        messages,
-      );
-      const groups = joinableGroups(selectedThreads);
-      const clicked = await settlePromise(() =>
-        api.contextMenu.show(
-          // Same groups as the single-thread menu: status, edit and organize, remove.
-          joinMenuGroups([
-            [
-              ...(unpinMenuItem
-                ? [{ ...unpinMenuItem, disabled: !canOperateThreads(pinnedSelectedThreads) }]
-                : []),
-              ...(canSnoozeSelection
-                ? [
-                    {
-                      id: "snooze",
-                      label: gt`Snooze (${{ count }})`,
-                      disabled: !canOperateThreads(selectedThreads, true),
-                      children: [
-                        ...snoozePresets.map((preset) => ({
-                          id: `snooze:${preset.id}`,
-                          label: preset.label,
-                          detail: preset.whenLabel,
-                          disabled: !canOperateThreads(selectedThreads, true),
-                        })),
-                        {
-                          id: "snooze:custom",
-                          label: gt`Custom…`,
-                          separatorBefore: snoozePresets.length > 0,
-                          disabled: !canOperateThreads(selectedThreads, true),
-                        },
-                      ],
-                    },
-                  ]
-                : []),
-              {
-                id: "settle",
-                label: gt`Settle (${{ count: settlingThreads.length }})`,
-                disabled: settlingThreads.length === 0 || !canOperateThreads(settlingThreads, true),
-              },
-              ...(markUnreadThreads.length > 0
-                ? [
-                    {
-                      id: "mark-unread",
-                      label: gt`Mark unread (${{ count: markUnreadThreads.length }})`,
-                    },
-                  ]
-                : []),
-            ],
-            [
-              ...(titleRegenerationMenuItem
-                ? [
-                    {
-                      ...titleRegenerationMenuItem,
-                      disabled:
-                        titleRegenerationMenuItem.disabled ||
-                        !canOperateThreads(regeneratableTitleThreads),
-                    },
-                  ]
-                : []),
-              ...(groups
-                ? buildGroupMenuItems(
-                    {
-                      grouped: selectedThreads.some((thread) => thread.group),
-                      groups,
-                      disabled: !canOperateThreads(selectedThreads),
-                    },
-                    messages,
-                  )
-                : []),
-            ],
-            [
-              {
-                id: "delete",
-                label: gt`Delete (${{ count }})`,
-                destructive: true,
-                disabled: !canOperateThreads(selectedThreads),
-              },
-            ],
-          ]),
-          position,
-          source,
+      return current && current.settledOverride !== "settled" ? [current] : [];
+    });
+    if (liveTargets.length === 0 || !checkThreadOperations(liveTargets, true, messages)) return;
+    settleThreads(
+      liveTargets.map((thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),
+    );
+    clearSelection();
+  };
+  const bulkUnsettle = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, true, messages)) return;
+    for (const thread of targets) {
+      attemptUnsettle(scopeThreadRef(thread.environmentId, thread.id));
+    }
+    clearSelection();
+  };
+  const bulkSnooze = (
+    targets: ReadonlyArray<EnvironmentThreadShell>,
+    preset: Pick<SnoozePreset, "snoozedUntil">,
+  ) => {
+    if (targets.length === 0) return;
+    void snoozeThreads(targets, preset);
+  };
+  const bulkUnsnooze = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, true, messages)) return;
+    for (const thread of targets) {
+      attemptUnsnooze(scopeThreadRef(thread.environmentId, thread.id));
+    }
+    clearSelection();
+  };
+  const bulkPin = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, undefined, messages)) return;
+    for (const thread of targets.toReversed()) {
+      attemptPin(scopeThreadRef(thread.environmentId, thread.id));
+    }
+    clearSelection();
+  };
+  const bulkUnpin = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, undefined, messages)) return;
+    const confirmation =
+      targets.length > 1 ? requestThreadsUnpinConfirmation(targets.length) : undefined;
+    for (const thread of targets) {
+      attemptUnpin(scopeThreadRef(thread.environmentId, thread.id), confirmation);
+    }
+    clearSelection();
+  };
+  const bulkRegenerateTitles = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, undefined, messages)) return;
+    clearSelection();
+    void (async () => {
+      const toast = titleRegenerationToast(
+        await Promise.all(
+          targets.map((thread) =>
+            regenerateThreadTitle({
+              environmentId: thread.environmentId,
+              input: { threadId: thread.id },
+            }),
+          ),
         ),
+        messages,
       );
-      if (clicked._tag === "Failure" || clicked.value === null) return;
-      const actionTargets =
-        clicked.value === "unpin"
-          ? pinnedSelectedThreads
-          : clicked.value === "regenerate-title"
-            ? regeneratableTitleThreads
-            : clicked.value === "settle"
-              ? settlingThreads.flatMap((thread) => {
-                  const current = threadByKeyRef.current.get(
-                    scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
-                  );
-                  return current && current.settledOverride !== "settled" ? [current] : [];
-                })
-              : selectedThreads;
-      if (clicked.value === "settle" && actionTargets.length === 0) return;
-      if (
-        clicked.value !== "mark-unread" &&
-        !checkThreadOperations(actionTargets, isThreadTriageAction(clicked.value), messages)
-      )
-        return;
-      // Read again: a group can be renamed or removed while the menu is open.
-      const joined = joinableGroups(selectedThreads)?.find(
-        (g) => clicked.value === `group:${g.id}`,
-      );
-      if (joined || clicked.value === "group" || clicked.value === "ungroup") {
-        clearSelection();
-        if (joined)
-          void setThreadGroups(selectedThreads.map((thread) => ({ thread, group: joined })));
-        else if (clicked.value === "group")
-          openThreadGroupDialog({ kind: "add", threads: selectedThreads });
-        else void setThreadGroups(ungrouped(selectedThreads));
+      if (toast) toastManager.add(toast);
+    })();
+  };
+  const bulkMarkUnread = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0) return;
+    for (const thread of targets) {
+      markThreadUnread(scopeThreadRef(thread.environmentId, thread.id));
+    }
+    clearSelection();
+  };
+  const bulkGroup = (targets: ReadonlyArray<EnvironmentThreadShell>, group?: ThreadGroup) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, undefined, messages)) return;
+    clearSelection();
+    if (group) void setThreadGroups(targets.map((thread) => ({ thread, group })));
+    else openThreadGroupDialog({ kind: "add", threads: [...targets] });
+  };
+  const bulkUngroup = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    if (targets.length === 0 || !checkThreadOperations(targets, undefined, messages)) return;
+    clearSelection();
+    void setThreadGroups(ungrouped([...targets]));
+  };
+  const bulkArchive = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    void (async () => {
+      const api = readLocalApi();
+      if (!api || targets.length === 0 || !checkThreadOperations(targets, undefined, messages)) {
         return;
       }
-      if (clicked.value?.startsWith("snooze:")) {
-        const preset =
-          clicked.value === "snooze:custom"
-            ? await requestCustomSnooze()
-            : pickSnoozePreset(
-                snoozePresets,
-                clicked.value.slice("snooze:".length),
-                timestampFormat,
-                selectedThreads[0]!.environmentId,
-                messages,
-              );
-        if (preset) {
-          await snoozeThreads(selectedThreads, preset);
-        }
-        return;
-      }
-      if (clicked.value === "unpin") {
-        const confirmation =
-          pinnedSelectedThreads.length > 1
-            ? requestThreadsUnpinConfirmation(pinnedSelectedThreads.length)
-            : undefined;
-        for (const thread of pinnedSelectedThreads) {
-          attemptUnpin(scopeThreadRef(thread.environmentId, thread.id), confirmation);
-        }
-        clearSelection();
-        return;
-      }
-      if (clicked.value === "regenerate-title") {
-        clearSelection();
-        const toast = titleRegenerationToast(
-          await Promise.all(
-            regeneratableTitleThreads.map((thread) =>
-              regenerateThreadTitle({
-                environmentId: thread.environmentId,
-                input: { threadId: thread.id },
-              }),
-            ),
-          ),
-          messages,
-        );
-        if (toast) toastManager.add(toast);
-        return;
-      }
-      if (clicked.value === "settle") {
-        settleThreads(
-          actionTargets.map((thread) =>
-            scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      const count = targets.length;
+      if (confirmThreadArchive) {
+        const confirmed = await settlePromise(() =>
+          api.dialogs.confirm(
+            gt`${plural(
+              { count },
+              {
+                one: part`Archive ${{ count }} thread?`,
+                other: part`Archive ${{ count }} threads?`,
+              },
+            )}`,
           ),
         );
-        clearSelection();
-        return;
+        if (confirmed._tag === "Failure" || !confirmed.value) return;
       }
-      if (clicked.value === "mark-unread") {
-        for (const thread of markUnreadThreads) {
-          markThreadUnread(scopeThreadRef(thread.environmentId, thread.id));
-        }
-        clearSelection();
-        return;
+      clearSelection();
+      const outcomes = await Promise.all(
+        targets.map((thread) => archiveThread(scopeThreadRef(thread.environmentId, thread.id))),
+      );
+      const failures = outcomes.flatMap((result) =>
+        result._tag === "Failure" && !isAtomCommandInterrupted(result) ? [result] : [],
+      );
+      if (failures.length > 0) {
+        const firstError = squashAtomCommandFailure(failures[0]!);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title:
+              failures.length < outcomes.length
+                ? gt`${plural(
+                    { count: failures.length },
+                    {
+                      one: part`Failed to archive ${{ count: failures.length }} thread`,
+                      other: part`Failed to archive ${{ count: failures.length }} threads`,
+                    },
+                  )}`
+                : gt`Failed to archive threads`,
+            description: thrownErrorMessage(firstError, messages) ?? gt`An error occurred.`,
+          }),
+        );
       }
-      if (clicked.value !== "delete") return;
+    })();
+  };
+  const bulkDelete = (targets: ReadonlyArray<EnvironmentThreadShell>) => {
+    void (async () => {
+      const api = readLocalApi();
+      if (!api || targets.length === 0 || useThreadSelectionStore.getState().deleting) return;
+      const selectedSnapshot = [...useThreadSelectionStore.getState().selectedThreadKeys];
+      const threadKeys = targets.map((thread) =>
+        scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+      );
+      const count = threadKeys.length;
+      setSelectionDeleting(true);
       if (confirmThreadDelete) {
         const confirmed = await settlePromise(() =>
           api.dialogs.confirm(
@@ -3287,26 +3229,26 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             { variant: "destructive" },
           ),
         );
-        if (confirmed._tag === "Failure" || !confirmed.value) return;
+        if (confirmed._tag === "Failure" || !confirmed.value) {
+          setSelectionDeleting(false);
+          return;
+        }
       }
-      if (
-        !checkThreadOperations(
-          threadKeys.flatMap((threadKey) => {
-            const thread = threadByKeyRef.current.get(threadKey);
-            return thread ? [thread] : [];
-          }),
-          undefined,
-          messages,
-        )
-      )
+      const liveTargets = threadKeys.flatMap((threadKey) => {
+        const thread = threadByKeyRef.current.get(threadKey);
+        return thread ? [thread] : [];
+      });
+      if (!checkThreadOperations(liveTargets, undefined, messages)) {
+        setSelectionDeleting(false);
         return;
+      }
       const { deletedThreadKeys, firstFailure } = await deleteSelectedThreadEntries({
         entries: threadKeys.map((threadKey) => ({ threadKey })),
-        delete: async ({ threadKey }, deletedThreadKeys) => {
+        delete: async ({ threadKey }, deletedKeys) => {
           const thread = threadByKeyRef.current.get(threadKey);
           if (!thread) return null;
           return deleteThread(scopeThreadRef(thread.environmentId, thread.id), {
-            deletedThreadKeys,
+            deletedThreadKeys: deletedKeys,
           });
         },
       });
@@ -3320,12 +3262,224 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           }),
         );
       }
-      removeFromSelection(
-        getThreadKeysToDeselectAfterDelete(selectedThreadKeys, deletedThreadKeys, (threadKey) => {
-          const threadRef = parseScopedThreadKey(threadKey);
-          return threadRef !== null && readThreadShell(threadRef) !== null;
-        }),
+      finishSelectionDelete(selectedSnapshot, deletedThreadKeys, (threadKey) => {
+        const threadRef = parseScopedThreadKey(threadKey);
+        return threadRef !== null && readThreadShell(threadRef) !== null;
+      });
+    })();
+  };
+  const bulkDeleteFromSelection = () => {
+    const selected = [...useThreadSelectionStore.getState().selectedThreadKeys].flatMap(
+      (threadKey) => {
+        const thread = threadByKeyRef.current.get(threadKey);
+        return thread ? [thread] : [];
+      },
+    );
+    if (selected.length === 0) return;
+    const plan = resolveBulkThreadActions({
+      threads: selected,
+      now: new Date().toISOString(),
+      settlementEnvironmentIds: serverConfigs,
+      snoozeEnvironmentIds: serverConfigs,
+      pinningEnvironmentIds: serverConfigs,
+      titleRegenerationEnvironmentIds: serverConfigs,
+      canOperateEnvironment: (envId) => readEnvironmentScope(envId, AuthOrchestrationOperateScope),
+      isTriageAllowed: (envId) => threadTriagePermitted(envId),
+    });
+    if (plan.delete.length > 0) bulkDelete(plan.delete);
+  };
+  const bulkSelectionHandlers: BulkThreadSelectionHandlers = {
+    settle: useStableCallback(bulkSettle),
+    unsettle: useStableCallback(bulkUnsettle),
+    snooze: useStableCallback(bulkSnooze),
+    unsnooze: useStableCallback(bulkUnsnooze),
+    pin: useStableCallback(bulkPin),
+    unpin: useStableCallback(bulkUnpin),
+    regenerateTitles: useStableCallback(bulkRegenerateTitles),
+    markUnread: useStableCallback(bulkMarkUnread),
+    group: useStableCallback(bulkGroup),
+    ungroup: useStableCallback(bulkUngroup),
+    archive: useStableCallback(bulkArchive),
+    deleteThreads: useStableCallback(bulkDelete),
+  };
+
+  const handleMultiSelectContextMenu = useStableCallback(
+    async (position: { x: number; y: number }, source: ContextMenuSource) => {
+      const api = readLocalApi();
+      if (!api) return;
+      const selectedThreadKeys = [...useThreadSelectionStore.getState().selectedThreadKeys];
+      const selectedThreads = selectedThreadKeys.flatMap((threadKey) => {
+        const thread = threadByKeyRef.current.get(threadKey);
+        return thread ? [thread] : [];
+      });
+      if (selectedThreads.length === 0) return;
+      const menuOpenedAt = new Date();
+      const plan = resolveBulkThreadActions({
+        threads: selectedThreads,
+        now: menuOpenedAt.toISOString(),
+        settlementEnvironmentIds: serverConfigs,
+        snoozeEnvironmentIds: serverConfigs,
+        pinningEnvironmentIds: serverConfigs,
+        titleRegenerationEnvironmentIds: serverConfigs,
+        canOperateEnvironment: (envId) =>
+          readEnvironmentScope(envId, AuthOrchestrationOperateScope),
+        isTriageAllowed: (envId) => threadTriagePermitted(envId),
+      });
+      const snoozeEnvironmentId = plan.snooze[0]?.environmentId;
+      // Presets sync across environments, so the first snoozeable selected thread's stand for all.
+      const snoozePresets =
+        snoozeEnvironmentId === undefined
+          ? []
+          : resolveSnoozePresets(menuOpenedAt, timestampFormat, snoozeEnvironmentId, messages);
+      const groups = joinableGroups(selectedThreads);
+      const canGroupOperate = canOperateThreads(selectedThreads);
+      const count = selectedThreads.length;
+      const titleRegenSupportedCount = selectedThreads.filter((thread) =>
+        serverConfigs.has(thread.environmentId),
+      ).length;
+      const unpinMenuItem = buildBulkUnpinContextMenuItem(
+        { pinnedCount: plan.unpin.length },
+        messages,
       );
+      const titleRegenerationMenuItem = buildBulkTitleRegenerationContextMenuItem(
+        {
+          supportedCount: titleRegenSupportedCount,
+          actionableCount: plan.regenerateTitle.length,
+        },
+        messages,
+      );
+      const clicked = await settlePromise(() =>
+        api.contextMenu.show(
+          // Same groups as the single-thread menu: status, edit and organize, remove.
+          joinMenuGroups([
+            [
+              ...(plan.pin.length > 0
+                ? [{ id: "pin", label: gt`Pin (${{ count: plan.pin.length }})` }]
+                : []),
+              ...(unpinMenuItem ? [unpinMenuItem] : []),
+              ...(plan.snooze.length > 0
+                ? [
+                    {
+                      id: "snooze",
+                      label: gt`Snooze (${{ count: plan.snooze.length }})`,
+                      children: [
+                        ...snoozePresets.map((preset) => ({
+                          id: `snooze:${preset.id}`,
+                          label: preset.label,
+                          detail: preset.whenLabel,
+                        })),
+                        {
+                          id: "snooze:custom",
+                          label: gt`Custom…`,
+                          separatorBefore: snoozePresets.length > 0,
+                        },
+                      ],
+                    },
+                  ]
+                : []),
+              ...(plan.unsnooze.length > 0
+                ? [{ id: "unsnooze", label: gt`Wake (${{ count: plan.unsnooze.length }})` }]
+                : []),
+              ...(plan.settle.length > 0
+                ? [{ id: "settle", label: gt`Settle (${{ count: plan.settle.length }})` }]
+                : []),
+              ...(plan.unsettle.length > 0
+                ? [{ id: "unsettle", label: gt`Un-settle (${{ count: plan.unsettle.length }})` }]
+                : []),
+              ...(plan.markUnread.length > 0
+                ? [
+                    {
+                      id: "mark-unread",
+                      label: gt`Mark unread (${{ count: plan.markUnread.length }})`,
+                    },
+                  ]
+                : []),
+            ],
+            [
+              ...(titleRegenerationMenuItem ? [titleRegenerationMenuItem] : []),
+              ...(groups
+                ? buildGroupMenuItems(
+                    {
+                      grouped: selectedThreads.some((thread) => thread.group),
+                      groups,
+                      disabled: !canGroupOperate,
+                    },
+                    messages,
+                  )
+                : []),
+            ],
+            [
+              ...(plan.archive.length > 0
+                ? [{ id: "archive", label: gt`Archive (${{ count: plan.archive.length }})` }]
+                : []),
+              {
+                id: "delete",
+                label: gt`Delete (${{ count: plan.delete.length > 0 ? plan.delete.length : count }})`,
+                destructive: true,
+                disabled: plan.delete.length === 0,
+              },
+            ],
+          ]),
+          position,
+          source,
+        ),
+      );
+      if (clicked._tag === "Failure" || clicked.value === null) return;
+      // Read again: a group can be renamed or removed while the menu is open.
+      const joined = joinableGroups(selectedThreads)?.find(
+        (g) => clicked.value === `group:${g.id}`,
+      );
+      if (joined || clicked.value === "group") {
+        bulkGroup(selectedThreads, joined);
+        return;
+      }
+      if (clicked.value === "ungroup") {
+        bulkUngroup(selectedThreads);
+        return;
+      }
+      if (clicked.value.startsWith("snooze:") && snoozeEnvironmentId !== undefined) {
+        const preset =
+          clicked.value === "snooze:custom"
+            ? await requestCustomSnooze()
+            : pickSnoozePreset(
+                snoozePresets,
+                clicked.value.slice("snooze:".length),
+                timestampFormat,
+                snoozeEnvironmentId,
+                messages,
+              );
+        if (preset) bulkSnooze(plan.snooze, preset);
+        return;
+      }
+      switch (clicked.value) {
+        case "pin":
+          bulkPin(plan.pin);
+          return;
+        case "unpin":
+          bulkUnpin(plan.unpin);
+          return;
+        case "unsnooze":
+          bulkUnsnooze(plan.unsnooze);
+          return;
+        case "settle":
+          bulkSettle(plan.settle);
+          return;
+        case "unsettle":
+          bulkUnsettle(plan.unsettle);
+          return;
+        case "regenerate-title":
+          bulkRegenerateTitles(plan.regenerateTitle);
+          return;
+        case "mark-unread":
+          bulkMarkUnread(plan.markUnread);
+          return;
+        case "archive":
+          bulkArchive(plan.archive);
+          return;
+        case "delete":
+          bulkDelete(plan.delete);
+          return;
+      }
     },
   );
 
@@ -3456,6 +3610,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                   readCanMoveThreads(threadRef.environmentId),
                 canTurnIntoProject: canTurnThreadIntoProject(threadRef),
                 canRename: !fromSearch,
+                canSelect: !fromSearch,
                 // With Labs off, an open window still offers its way back.
                 canPopout: threadPopoutsSupported && (threadPopoutWindowsEnabled || wasPoppedOut),
                 isPoppedOut: wasPoppedOut,
@@ -3499,6 +3654,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           return;
         }
         switch (clicked.value) {
+          case "select":
+            enterSelectionMode(threadKey);
+            return;
           case "group":
             openThreadGroupDialog({ kind: "add", threads: [thread] });
             return;
@@ -3780,12 +3938,47 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     openCommandPalette({ open: "new-thread-in" });
   };
 
+  const handleSidebarKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (
+      event.defaultPrevented ||
+      isCommandPaletteOpen() ||
+      isModelPickerOpen() ||
+      isSearchingThreads ||
+      renamingThreadKey !== null ||
+      isEditableFocused(event.target)
+    ) {
+      return;
+    }
+    const selection = useThreadSelectionStore.getState();
+    if (selection.deleting) return;
+    const isMod = isMacPlatform(navigator.platform)
+      ? event.metaKey && !event.ctrlKey
+      : event.ctrlKey && !event.metaKey;
+    if (isMod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "a") {
+      if (!selection.isSelecting()) return;
+      event.preventDefault();
+      toggleSelectAll(orderedThreadKeysRef.current);
+      return;
+    }
+    if (
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey &&
+      (event.key === "Delete" || event.key === "Backspace")
+    ) {
+      if (selection.selectedThreadKeys.size === 0) return;
+      event.preventDefault();
+      bulkDeleteFromSelection();
+    }
+  };
+
   const newThreadShortcutLabel =
     shortcutLabelForCommand(keybindings, "chat.new") ??
     (canReuseCurrentProject ? shortcutLabelForCommand(keybindings, "chat.newLocal") : undefined);
   const newThreadInProjectShortcutLabel = shortcutLabelForCommand(keybindings, "chat.newLocal");
   return (
-    <SidebarFolderDrop>
+    <SidebarFolderDrop onKeyDown={handleSidebarKeyDown}>
       <SidebarChromeHeader isElectron={isElectron} />
       <SidebarContent
         ref={sidebarContentRef}
@@ -3816,6 +4009,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           >
             <SidebarThreadHeader
               hasProjects={projects.length > 0 || excludedIds.length > 0}
+              hasSelectableThreads={orderedThreadKeys.length > 0}
               projectScope={
                 <SidebarProjectScopeMenu
                   triggerRef={projectScopeTriggerRef}
@@ -4170,6 +4364,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           }
                           timestampFormat={timestampFormat}
                           onThreadClick={handleThreadClickStable}
+                          onThreadCheckboxClick={handleThreadCheckboxClick}
                           onThreadActivate={navigateToThread}
                           onStartRename={startThreadRename}
                           onRenameTitleChange={setRenamingTitle}
@@ -4510,6 +4705,14 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           ) : null}
         </SidebarGroup>
       </SidebarContent>
+      <SidebarThreadSelectionBar
+        orderedThreadKeys={orderedThreadKeys}
+        threadByKey={threadByKey}
+        serverConfigs={serverConfigs}
+        snoozeNow={snoozeNow}
+        timestampFormat={timestampFormat}
+        actions={bulkSelectionHandlers}
+      />
       <SidebarChromeFooter isElectron={isElectron} />
     </SidebarFolderDrop>
   );
