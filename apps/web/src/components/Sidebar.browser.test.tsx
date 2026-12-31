@@ -37,6 +37,7 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
 import { I18nProvider } from "../i18n/I18nProvider";
+import { readLocalApi } from "../localApi";
 import {
   readEnvironmentServerConfigLoaded,
   readThreadShell,
@@ -46,6 +47,8 @@ import {
 } from "../state/entities";
 import { projectFaviconUrlAtom } from "../state/assets";
 import { useEnvironmentIdentities } from "../state/environments";
+import { readEnvironmentScope } from "../state/session";
+import { threadEnvironment } from "../state/threads";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useThreadRunningTerminalIds } from "../state/terminalSessions";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
@@ -1802,5 +1805,124 @@ describe("sidebar thread project name", () => {
     await expect
       .element(screen.getByRole("button", { name: "Thread 0, storefront" }))
       .toBeInTheDocument();
+  });
+});
+
+describe("sidebar multi-select mode", () => {
+  it("enters selection mode, toggles rows without navigating, selects all/none, and bulk deletes", async () => {
+    using stack = new DisposableStack();
+    const activeProject = project("active");
+    const threads = Array.from({ length: 4 }, (_, index) => threadShell(activeProject.id, index));
+    const keys = threads.map((thread) =>
+      scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id)),
+    );
+    const deletedIds = new Set<string>();
+    const selection = useThreadSelectionStore.getState();
+    selection.clearSelection();
+    stack.defer(() => selection.clearSelection());
+
+    const deleteSpy = vi.fn().mockImplementation(async (args: { input: { threadId: string } }) => {
+      deletedIds.add(args.input.threadId);
+      return AsyncResult.success(undefined);
+    });
+    const noopSpy = vi.fn().mockResolvedValue(AsyncResult.success(undefined));
+    const confirm = vi.fn().mockResolvedValue(true);
+
+    vi.mocked(useNowMinute).mockReturnValue("2026-01-01T00:00");
+    vi.mocked(useProjects).mockReturnValue([activeProject]);
+    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+    vi.mocked(useThreadRouteTarget).mockReset();
+    vi.mocked(useServerConfigEnvironmentIds).mockReturnValue(
+      new Set([activeProject.environmentId]),
+    );
+    vi.mocked(readEnvironmentServerConfigLoaded).mockReturnValue(true);
+    vi.mocked(readEnvironmentScope).mockReturnValue(true);
+    vi.mocked(readLocalApi).mockReturnValue({
+      dialogs: { confirm },
+    } as unknown as ReturnType<typeof readLocalApi>);
+    vi.mocked(useOrchestrationCommand).mockImplementation((command) =>
+      command === threadEnvironment.delete ? deleteSpy : noopSpy,
+    );
+    vi.mocked(readThreadShell).mockImplementation((ref) =>
+      deletedIds.has(ref.threadId)
+        ? null
+        : (threads.find((thread) => thread.id === ref.threadId) ?? null),
+    );
+    stack.defer(() => {
+      vi.mocked(useNowMinute).mockReset();
+      vi.mocked(useProjects).mockReset();
+      vi.mocked(useQuietThreadShells).mockReset();
+      vi.mocked(useServerConfigEnvironmentIds).mockReset();
+      vi.mocked(readEnvironmentServerConfigLoaded).mockReset();
+      vi.mocked(readEnvironmentScope).mockReset();
+      vi.mocked(readLocalApi).mockReset();
+      vi.mocked(useOrchestrationCommand).mockReset();
+      vi.mocked(readThreadShell).mockReset();
+    });
+
+    const root = createRootRoute({
+      component: () => (
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>
+      ),
+    });
+    const router = createRouter({
+      routeTree: root.addChildren([
+        createRoute({ getParentRoute: () => root, path: "/" }),
+        createRoute({ getParentRoute: () => root, path: "/$environmentId/$threadId" }),
+      ]),
+      history: createMemoryHistory({ initialEntries: ["/local/thread-0"] }),
+      disableGlobalCatchBoundary: true,
+    });
+    await using screen = await render(
+      <I18nProvider>
+        <RouterProvider router={router} />
+      </I18nProvider>,
+      { router: false },
+    );
+
+    const selectionBar = () =>
+      screen.container.querySelector('[data-testid="sidebar-thread-selection-bar"]');
+    expect(selectionBar()).toBeNull();
+    expect(screen.container.querySelectorAll('[data-testid="sidebar-row-checkbox"]')).toHaveLength(
+      0,
+    );
+
+    await userEvent.click(screen.getByRole("button", { name: "Select threads" }));
+    await expect.poll(selectionBar).not.toBeNull();
+    await expect
+      .poll(() => screen.container.querySelectorAll('[data-testid="sidebar-row-checkbox"]').length)
+      .toBe(4);
+
+    await userEvent.click(screen.getByText("Thread 1", { exact: true }));
+    await userEvent.click(screen.getByText("Thread 2", { exact: true }));
+    expect(useThreadSelectionStore.getState().selectedThreadKeys).toEqual(
+      new Set([keys[1], keys[2]]),
+    );
+    expect(router.state.location.pathname).toBe("/local/thread-0");
+
+    const bar = page.elementLocator(selectionBar()!);
+    await userEvent.click(bar.getByRole("button", { name: "Select all" }));
+    expect(useThreadSelectionStore.getState().selectedThreadKeys).toEqual(new Set(keys));
+    await expect.element(bar.getByRole("button", { name: "Deselect all" })).toBeVisible();
+
+    await userEvent.click(bar.getByRole("button", { name: "Deselect all" }));
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+    expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+    await expect.element(bar.getByRole("button", { name: "Select all" })).toBeVisible();
+
+    await userEvent.click(screen.getByText("Thread 1", { exact: true }));
+    await userEvent.click(screen.getByText("Thread 2", { exact: true }));
+    await userEvent.click(bar.getByRole("button", { name: "Delete" }));
+
+    await expect.poll(() => confirm.mock.calls.length).toBe(1);
+    await expect.poll(() => deleteSpy.mock.calls.length).toBe(2);
+    expect(deleteSpy.mock.calls.map(([call]) => call.input.threadId).toSorted()).toEqual([
+      "thread-1",
+      "thread-2",
+    ]);
+    await expect.poll(() => useThreadSelectionStore.getState().selectionMode).toBe(false);
+    await expect.poll(selectionBar).toBeNull();
   });
 });

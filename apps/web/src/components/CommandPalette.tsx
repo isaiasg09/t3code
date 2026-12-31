@@ -75,6 +75,7 @@ import {
   FolderPlusIcon,
   MessageSquareDashedIcon,
   LinkIcon,
+  ListChecksIcon,
   MessageSquareIcon,
   PaletteIcon,
   RotateCcwIcon,
@@ -307,6 +308,7 @@ import { readPullRequestListPreferences } from "~/components/pullRequest/pullReq
 import { readIssueListPreferences } from "~/components/issue/issueListPreferences";
 import { IssueGlyph } from "~/components/issue/issuePresentation";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
+import { useThreadSelectionStore } from "../threadSelectionStore";
 import { threadRecentUse } from "@t3tools/shared/paletteSearch";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
@@ -494,6 +496,9 @@ function OpenCommandPaletteDialog(props: {
   }
   const clientSettings = useClientSettings(selectCommandPaletteClientSettings);
   const boringSidebarEnabled = useClientSettings((settings) => settings.boringSidebarEnabled);
+  const isSelectingThreads = useThreadSelectionStore(
+    (state) => state.selectionMode || state.selectedThreadKeys.size > 0,
+  );
   const moveWorkspace = useAtomCommand(projectEnvironment.moveThreadWorkspace, {
     reportFailure: false,
   });
@@ -1963,6 +1968,25 @@ function OpenCommandPaletteDialog(props: {
     ],
     icon: <FolderIcon className={ITEM_ICON_CLASS} />,
     run: () => updateClientSettings({ boringSidebarEnabled: !boringSidebarEnabled }),
+  });
+
+  actionItems.push({
+    kind: "action",
+    value: "action:toggle-thread-selection",
+    title: isSelectingThreads ? gt`Exit thread selection` : gt`Select threads`,
+    searchTerms: [
+      "select threads",
+      "multi select",
+      "bulk delete",
+      "bulk actions",
+      "select multiple threads",
+    ],
+    icon: <ListChecksIcon className={ITEM_ICON_CLASS} />,
+    run: async () => {
+      const selection = useThreadSelectionStore.getState();
+      if (selection.isSelecting()) selection.clearSelection();
+      else selection.enterSelectionMode();
+    },
   });
 
   if (environments.some((environment) => environment.serverConfig !== null)) {

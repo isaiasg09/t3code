@@ -79,4 +79,73 @@ describe("threadSelectionStore", () => {
       ]);
     });
   });
+
+  describe("explicit selection mode and bulk delete lifecycle", () => {
+    it("enters selection mode cleanly without pulling in the open thread on toggle or range", () => {
+      const store = useThreadSelectionStore.getState();
+      store.enterSelectionMode();
+      expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+      expect(useThreadSelectionStore.getState().isSelecting()).toBe(true);
+      expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+
+      store.toggleThread(THREAD_C, THREAD_B);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([THREAD_C]);
+
+      store.toggleThread(THREAD_C, THREAD_B);
+      store.rangeSelectTo(THREAD_D, ORDERED, THREAD_B);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([THREAD_D]);
+
+      store.enterSelectionMode(THREAD_A);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([THREAD_A]);
+    });
+
+    it("toggles select-all while keeping selection mode active", () => {
+      const store = useThreadSelectionStore.getState();
+      store.toggleSelectAll(ORDERED);
+      expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([...ORDERED]);
+
+      store.toggleSelectAll(ORDERED);
+      expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+      expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+    });
+
+    it("prunes threads that leave the visible list", () => {
+      const store = useThreadSelectionStore.getState();
+      store.enterSelectionMode(THREAD_A);
+      store.toggleThread(THREAD_D);
+      store.pruneSelection(new Set([THREAD_A, THREAD_B]));
+
+      const state = useThreadSelectionStore.getState();
+      expect([...state.selectedThreadKeys]).toEqual([THREAD_A]);
+      expect(state.anchorThreadKey).toBeNull();
+    });
+
+    it("locks selection while deleting and exits only when all selected threads are deleted", () => {
+      const store = useThreadSelectionStore.getState();
+      store.enterSelectionMode(THREAD_A);
+      store.toggleThread(THREAD_B);
+      store.setDeleting(true);
+
+      store.toggleThread(THREAD_C);
+      store.toggleSelectAll(ORDERED);
+      store.rangeSelectTo(THREAD_E, ORDERED);
+      store.enterSelectionMode(THREAD_E);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys].toSorted()).toEqual([
+        THREAD_A,
+        THREAD_B,
+      ]);
+
+      store.finishDelete([THREAD_A, THREAD_B], new Set([THREAD_A]), (key) => key !== THREAD_A);
+      expect(useThreadSelectionStore.getState().deleting).toBe(false);
+      expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+      expect([...useThreadSelectionStore.getState().selectedThreadKeys]).toEqual([THREAD_B]);
+
+      store.setDeleting(true);
+      store.finishDelete([THREAD_B], new Set([THREAD_B]), () => false);
+      expect(useThreadSelectionStore.getState().deleting).toBe(false);
+      expect(useThreadSelectionStore.getState().selectionMode).toBe(false);
+      expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+    });
+  });
 });

@@ -185,4 +185,28 @@ describe("chat route commands", () => {
     expect(pressMod("j").defaultPrevented).toBe(false);
     expect(startNewThread).toHaveBeenCalledOnce();
   });
+
+  it("exits explicit thread selection mode with Escape unless deletion is running", () => {
+    const { router } = routerAt(CHAT);
+    using stack = new DisposableStack();
+    stack.defer(installChatRouteCommands(router));
+    stack.defer(() => useThreadSelectionStore.getState().clearSelection());
+
+    const selection = useThreadSelectionStore.getState();
+    selection.clearSelection();
+    selection.enterSelectionMode();
+    expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+    expect(useThreadSelectionStore.getState().selectedThreadKeys.size).toBe(0);
+
+    expect(pressEscape().defaultPrevented).toBe(true);
+    expect(useThreadSelectionStore.getState().selectionMode).toBe(false);
+
+    selection.enterSelectionMode("env:thread-1");
+    selection.setDeleting(true);
+    expect(pressEscape().defaultPrevented).toBe(false);
+    expect(useThreadSelectionStore.getState().selectionMode).toBe(true);
+    expect(useThreadSelectionStore.getState().selectedThreadKeys).toEqual(
+      new Set(["env:thread-1"]),
+    );
+  });
 });

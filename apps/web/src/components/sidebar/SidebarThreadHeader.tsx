@@ -1,5 +1,5 @@
 import { useGT } from "gt-react";
-import { SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
+import { ListChecksIcon, SearchIcon, SquarePenIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -10,6 +10,7 @@ import {
 import { useStore } from "zustand";
 
 import { cn } from "~/lib/utils";
+import { useThreadSelectionStore } from "../../threadSelectionStore";
 import { Button } from "../ui/button";
 import { SidebarInput, SidebarMenuButton } from "../ui/sidebar";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -22,6 +23,7 @@ import {
 
 export interface SidebarThreadHeaderProps {
   hasProjects: boolean;
+  hasSelectableThreads: boolean;
   projectScope: ReactNode;
   onNewThread: (event: ReactMouseEvent) => void;
   newThreadDisabled: boolean;
@@ -41,6 +43,7 @@ export interface SidebarThreadHeaderProps {
 
 export function SidebarThreadHeader({
   hasProjects,
+  hasSelectableThreads,
   projectScope,
   onNewThread,
   newThreadDisabled,
@@ -94,6 +97,10 @@ export function SidebarThreadHeader({
       </div>
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
+        <SidebarSelectThreadsButton
+          hasSelectableThreads={hasSelectableThreads}
+          isSearching={isSearching}
+        />
         <SidebarHeaderIconButton
           label={gt`New thread`}
           tooltip={
@@ -117,6 +124,39 @@ export function SidebarThreadHeader({
         </SidebarHeaderIconButton>
       </div>
     </div>
+  );
+}
+
+/** Isolated toggle so selection changes never re-render the sidebar header or search input. */
+function SidebarSelectThreadsButton({
+  hasSelectableThreads,
+  isSearching,
+}: {
+  hasSelectableThreads: boolean;
+  isSearching: boolean;
+}) {
+  const gt = useGT();
+  const isSelecting = useThreadSelectionStore(
+    (state) => state.selectionMode || state.selectedThreadKeys.size > 0,
+  );
+  const deleting = useThreadSelectionStore((state) => state.deleting);
+  const enterSelectionMode = useThreadSelectionStore((state) => state.enterSelectionMode);
+  const clearSelection = useThreadSelectionStore((state) => state.clearSelection);
+  const label = isSelecting ? gt`Cancel selection` : gt`Select threads`;
+
+  return (
+    <SidebarHeaderIconButton
+      label={label}
+      active={isSelecting}
+      aria-pressed={isSelecting}
+      disabled={deleting || (!isSelecting && (!hasSelectableThreads || isSearching))}
+      onClick={() => {
+        if (isSelecting) clearSelection();
+        else enterSelectionMode();
+      }}
+    >
+      <ListChecksIcon />
+    </SidebarHeaderIconButton>
   );
 }
 
@@ -166,12 +206,14 @@ function SidebarSearchInput({
 export function SidebarHeaderIconButton({
   label,
   tooltip = label,
+  active,
   className,
   children,
   ...rest
 }: {
   label: string;
   tooltip?: ReactNode;
+  active?: boolean | undefined;
   className?: string | undefined;
   children?: ReactNode;
 } & Omit<
@@ -184,6 +226,7 @@ export function SidebarHeaderIconButton({
         <SidebarMenuButton
           size="icon"
           type="button"
+          isActive={active === true}
           aria-label={label}
           {...rest}
           className={cn("relative size-7 shrink-0 not-pointer-fine:overflow-visible", className)}
